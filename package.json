@@ -1,6 +1,6 @@
 {
   "name": "@categori/app-auth-client",
-  "version": "0.1.0-alpha.5",
+  "version": "0.1.0-alpha.6",
   "description": "Provider-configured browser authorization-code/PKCE and session lifecycle shared across categori applications.",
   "private": true,
   "type": "module",

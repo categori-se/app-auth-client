@@ -442,3 +442,200 @@ test("only matching current provider and exchange failures consume PKCE and rest
     });
   }
 });
+
+test("token deadlines reject unbounded or invalid configuration before issuing any request", () => {
+  const fixture = browser();
+  try {
+    for (const value of [0, -1, 60001, Infinity, NaN, "15000", null]) {
+      assert.throws(() => fixture.client("app", {tokenRequestTimeoutMs: value}), /token request timeout/);
+    }
+    for (const value of [1, 15000, 60000]) assert.ok(fixture.client("app", {tokenRequestTimeoutMs: value}));
+  } finally { fixture.restore(); }
+});
+
+test("the default exchange deadline aborts a stalled fetch, consumes only its PKCE and never replays the code", async t => {
+  const fixture = browser();
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  try {
+    fixture.callback();
+    const fetchResult = deferred(), client = fixture.client();
+    let calls = 0, signal, parsed = false, cancelled = 0, finished = false;
+    globalThis.fetch = (_, options) => { calls++; signal = options.signal; return fetchResult.promise; };
+    const running = client.loadAuthSession();
+    running.then(() => { finished = true; });
+    t.mock.timers.tick(14999);
+    await Promise.resolve();
+    assert.equal(finished, false);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    const result = await running;
+    assert.equal(result.status, "unauthenticated");
+    assert.match(result.error, /could not be read/);
+    assert.equal(signal.aborted, true);
+    assert.equal(fixture.storage.getItem("app.pkce"), null);
+    assert.equal(window.location.search, "");
+    fetchResult.resolve({ok: true, body: {cancel() { cancelled++; return Promise.resolve(); }}, json() { parsed = true; return tokenSet(); }});
+    await new Promise(setImmediate);
+    assert.equal(parsed, false);
+    assert.equal(cancelled, 1);
+    assert.equal(client.getStoredAuthSession(), null);
+    assert.equal((await client.loadAuthSession()).status, "unauthenticated");
+    assert.equal(calls, 1);
+  } finally { t.mock.timers.reset(); fixture.restore(); }
+});
+
+test("one exchange deadline covers both header wait and an abort-ignoring response body", async t => {
+  const fixture = browser();
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  try {
+    fixture.callback();
+    const headers = deferred(), body = deferred(), started = deferred();
+    const client = fixture.client("app", {...accessOptions, tokenRequestTimeoutMs: 25});
+    let calls = 0, signal, cancelled = 0, finished = false;
+    globalThis.fetch = (_, options) => { calls++; signal = options.signal; return headers.promise; };
+    const running = client.loadAuthSession();
+    running.then(() => { finished = true; });
+    t.mock.timers.tick(10);
+    headers.resolve({ok: true, body: {cancel() { cancelled++; return Promise.resolve(); }}, json() { started.resolve(); return body.promise; }});
+    await started.promise;
+    t.mock.timers.tick(14);
+    await Promise.resolve();
+    assert.equal(finished, false);
+    t.mock.timers.tick(1);
+    assert.equal((await running).status, "unauthenticated");
+    assert.equal(signal.aborted, true);
+    assert.equal(cancelled, 1);
+    assert.equal(fixture.storage.getItem("app.pkce"), null);
+    body.resolve(tokenSet());
+    await new Promise(setImmediate);
+    assert.equal(client.getStoredAuthSession(), null);
+    assert.equal(calls, 1);
+  } finally { t.mock.timers.reset(); fixture.restore(); }
+});
+
+test("a timed-out exchange cannot remove newer sign-in, session or signout state", async t => {
+  for (const change of ["pending sign-in", "session replacement", "signout"]) {
+    await t.test(change, async t => {
+      const fixture = browser();
+      t.mock.timers.enable({apis: ["setTimeout"]});
+      try {
+        fixture.callback();
+        const body = deferred(), started = deferred(), client = fixture.client("app", {...accessOptions, tokenRequestTimeoutMs: 25});
+        let calls = 0;
+        globalThis.fetch = async () => { calls++; return {ok: true, json() { started.resolve(); return body.promise; }}; };
+        const running = client.loadAuthSession();
+        await started.promise;
+        let pending = null, replacement = null;
+        if (change === "pending sign-in") {
+          await client.beginSignIn();
+          pending = fixture.storage.getItem("app.pkce");
+        } else if (change === "session replacement") {
+          replacement = JSON.stringify(legacyAccessSession({accessToken: "replacement-access", expiresAt: Date.now() + 3600000}));
+          fixture.storage.setItem("app.session", replacement);
+          pending = fixture.storage.getItem("app.pkce");
+        } else client.signOut();
+        const href = window.location.href;
+        t.mock.timers.tick(25);
+        const result = await running;
+        assert.equal(result.status, replacement ? "authenticated" : "unauthenticated");
+        assert.equal(fixture.storage.getItem("app.pkce"), pending);
+        assert.equal(fixture.storage.getItem("app.session"), replacement);
+        assert.equal(window.location.href, href);
+        body.resolve(tokenSet("late-user"));
+        await new Promise(setImmediate);
+        assert.equal(fixture.storage.getItem("app.pkce"), pending);
+        assert.equal(fixture.storage.getItem("app.session"), replacement);
+        assert.equal(calls, 1);
+      } finally { t.mock.timers.reset(); fixture.restore(); }
+    });
+  }
+});
+
+test("stalled refresh headers and bodies have one bounded flight and cannot revive expired sessions", async t => {
+  for (const stage of ["headers", "body"]) {
+    await t.test(stage, async t => {
+      const fixture = browser();
+      t.mock.timers.enable({apis: ["setTimeout"]});
+      try {
+        fixture.storage.setItem("app.session", JSON.stringify(legacyAccessSession()));
+        const wait = deferred(), started = deferred(), client = fixture.client("app", {...accessOptions, tokenRequestTimeoutMs: 25});
+        let calls = 0, signal, parsed = false, cancelled = 0;
+        globalThis.fetch = (_, options) => {
+          calls++; signal = options.signal;
+          return stage === "headers" ? wait.promise : Promise.resolve({ok: true, body: {cancel() { cancelled++; return Promise.resolve(); }}, json() { parsed = true; started.resolve(); return wait.promise; }});
+        };
+        const first = client.getAccessToken(), second = client.getAccessToken();
+        if (stage === "body") await started.promise;
+        assert.equal(calls, 1);
+        t.mock.timers.tick(25);
+        assert.deepEqual(await Promise.all([first, second]), [null, null]);
+        assert.equal(signal.aborted, true);
+        assert.equal(fixture.storage.getItem("app.session"), null);
+        assert.equal(await client.getAccessToken(), null);
+        if (stage === "headers") wait.resolve({ok: true, body: {cancel() { cancelled++; return Promise.resolve(); }}, json() { parsed = true; return tokenSet(); }});
+        else wait.resolve(tokenSet());
+        await new Promise(setImmediate);
+        assert.equal(parsed, stage === "body");
+        assert.equal(cancelled, 1);
+        assert.equal(fixture.storage.getItem("app.session"), null);
+        assert.equal(calls, 1);
+      } finally { t.mock.timers.reset(); fixture.restore(); }
+    });
+  }
+});
+
+test("a refresh timeout preserves newer session, pending sign-in and signout decisions", async t => {
+  for (const change of ["session replacement", "pending sign-in", "signout"]) {
+    await t.test(change, async t => {
+      const fixture = browser();
+      t.mock.timers.enable({apis: ["setTimeout"]});
+      try {
+        const old = JSON.stringify(legacyAccessSession());
+        fixture.storage.setItem("app.session", old);
+        const body = deferred(), started = deferred(), client = fixture.client("app", {...accessOptions, tokenRequestTimeoutMs: 25});
+        let calls = 0;
+        globalThis.fetch = async () => { calls++; return {ok: true, json() { started.resolve(); return body.promise; }}; };
+        const running = client.getAccessToken();
+        await started.promise;
+        let expected = old, pending = null;
+        if (change === "session replacement") {
+          expected = JSON.stringify(legacyAccessSession({accessToken: "replacement-access", expiresAt: Date.now() + 3600000}));
+          fixture.storage.setItem("app.session", expected);
+        } else if (change === "pending sign-in") {
+          await client.beginSignIn();
+          pending = fixture.storage.getItem("app.pkce");
+        } else { client.signOut(); expected = null; }
+        t.mock.timers.tick(25);
+        assert.equal(await running, null);
+        assert.equal(fixture.storage.getItem("app.session"), expected);
+        assert.equal(fixture.storage.getItem("app.pkce"), pending);
+        body.resolve(tokenSet("late-user"));
+        await new Promise(setImmediate);
+        assert.equal(fixture.storage.getItem("app.session"), expected);
+        assert.equal(fixture.storage.getItem("app.pkce"), pending);
+        assert.equal(calls, 1);
+      } finally { t.mock.timers.reset(); fixture.restore(); }
+    });
+  }
+});
+
+test("successful exchange and refresh clear deadlines without cancelling or repeating requests", async t => {
+  const fixture = browser();
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  try {
+    fixture.callback();
+    const requests = [], client = fixture.client("app", {...accessOptions, tokenRequestTimeoutMs: 25});
+    globalThis.fetch = async (_, options) => { requests.push(options); return Response.json({...tokenSet(), refresh_token: "fixture-refresh"}); };
+    assert.equal((await client.loadAuthSession()).status, "authenticated");
+    t.mock.timers.tick(26);
+    assert.equal(requests[0].signal.aborted, false);
+    const previous = JSON.parse(fixture.storage.getItem("app.session"));
+    fixture.storage.setItem("app.session", JSON.stringify({...previous, expiresAt: Date.now() - 1000}));
+    assert.equal(await client.getAccessToken(), tokenSet().access_token);
+    t.mock.timers.tick(26);
+    assert.equal(requests[1].signal.aborted, false);
+    assert.equal(await client.getAccessToken(), tokenSet().access_token);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests.map(request => request.body.get("grant_type")), ["authorization_code", "refresh_token"]);
+  } finally { t.mock.timers.reset(); fixture.restore(); }
+});
