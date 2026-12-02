@@ -11,6 +11,7 @@ export function createAuthClient({
   displayNameFallback = "User",
   sessionMode = "identity-token",
   refreshSession = false,
+  tokenRequestTimeoutMs = 15000,
   displayUser,
   pkceMaxAgeMs,
   capturePkceContext,
@@ -33,6 +34,9 @@ export function createAuthClient({
   }
   if (!["identity-token", "access-token"].includes(sessionMode) || typeof refreshSession !== "boolean") {
     throw new TypeError("An explicit supported session mode and boolean refresh option are required.");
+  }
+  if (!Number.isFinite(tokenRequestTimeoutMs) || tokenRequestTimeoutMs < 1 || tokenRequestTimeoutMs > 60000) {
+    throw new TypeError("The token request timeout must be a finite number between 1 and 60000 milliseconds.");
   }
   if (pkceMaxAgeMs !== undefined && (!Number.isFinite(pkceMaxAgeMs) || pkceMaxAgeMs <= 0)) {
     throw new TypeError("The pending sign-in lifetime must be a positive finite number.");
@@ -159,25 +163,19 @@ export function createAuthClient({
   }
 
   async function refreshAccessToken(context, previousSession) {
-    let response;
+    let result;
     try {
-      response = await fetch(config.tokenEndpoint, {
-        method: "POST",
-        headers: {"content-type": "application/x-www-form-urlencoded"},
-        redirect: "error", credentials: "omit",
-        body: new URLSearchParams({grant_type: "refresh_token", client_id: config.clientId, refresh_token: previousSession.refreshToken})
-      });
+      result = await requestTokens(
+        new URLSearchParams({grant_type: "refresh_token", client_id: config.clientId, refresh_token: previousSession.refreshToken}),
+        () => isRefreshContextCurrent(context)
+      );
     } catch {
       return finishFailedRefresh(context);
     }
-    if (!isRefreshContextCurrent(context)) return null;
-    if (!response.ok) return finishFailedRefresh(context);
-    let tokenSet;
-    try { tokenSet = await response.json(); }
-    catch { return finishFailedRefresh(context); }
-    if (!isRefreshContextCurrent(context)) return null;
+    if (result.stale || !isRefreshContextCurrent(context)) return null;
+    if (result.timedOut || result.bodyError || !result.response.ok) return finishFailedRefresh(context);
     let session;
-    try { session = sessionFromTokens(tokenSet, previousSession, true); }
+    try { session = sessionFromTokens(result.tokenSet, previousSession, true); }
     catch { return finishFailedRefresh(context); }
     if (!isRefreshContextCurrent(context)) return null;
     const raw = JSON.stringify(session);
@@ -190,6 +188,49 @@ export function createAuthClient({
     record.lastRaw = raw;
     memorySession = null;
     return validSession(session) ? session.accessToken : null;
+  }
+
+  async function requestTokens(body, isCurrent) {
+    const controller = new AbortController();
+    let response, expired = false, timer;
+    const timedOut = {timedOut: true};
+    const request = (async () => {
+      response = await fetch(config.tokenEndpoint, {
+        method: "POST",
+        headers: {"content-type": "application/x-www-form-urlencoded"},
+        redirect: "error", credentials: "omit", body, signal: controller.signal
+      });
+      if (expired || !isCurrent()) {
+        cancelTokenBody(response);
+        return {stale: true};
+      }
+      if (!response.ok) {
+        cancelTokenBody(response);
+        return {response};
+      }
+      let tokenSet;
+      try { tokenSet = await response.json(); }
+      catch { return {response, bodyError: true}; }
+      if (expired || !isCurrent()) return {stale: true};
+      return {response, tokenSet};
+    })();
+    // Racing the complete read also bounds fetch implementations/body readers
+    // that ignore abort. Only the winning result reaches session persistence.
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        expired = true;
+        resolve(timedOut);
+        controller.abort();
+        cancelTokenBody(response);
+      }, tokenRequestTimeoutMs);
+    });
+    try { return await Promise.race([request, deadline]); }
+    finally { clearTimeout(timer); }
+  }
+
+  function cancelTokenBody(response) {
+    try { response?.body?.cancel()?.catch(() => {}); }
+    catch { /* A body already owned by json() is cancelled by the signal. */ }
   }
 
   function finishFailedRefresh(context) {
@@ -268,35 +309,21 @@ export function createAuthClient({
       code_verifier: pending.verifier
     });
 
-    let response;
+    let result;
     try {
-      response = await fetch(config.tokenEndpoint, {
-        method: "POST",
-        headers: {"content-type": "application/x-www-form-urlencoded"},
-        redirect: "error",
-        credentials: "omit",
-        body
-      });
+      result = await requestTokens(body, () => isAuthContextCurrent(context));
     } catch (error) {
       if (!isAuthContextCurrent(context)) return currentAuthResult("Sign-in changed. Start sign-in again.");
       if (sessionMode === "access-token") return finishFailedSignIn(context, "The sign-in response could not be read. Start sign-in again.");
       throw error;
     }
-    if (!isAuthContextCurrent(context)) return currentAuthResult("Sign-in changed. Start sign-in again.");
-    if (!response.ok) return finishFailedSignIn(context, `Token exchange failed with HTTP ${response.status}.`);
-
-    let tokenSet;
-    try {
-      tokenSet = await response.json();
-    } catch (error) {
-      if (!isAuthContextCurrent(context)) return currentAuthResult("Sign-in changed. Start sign-in again.");
-      return finishFailedSignIn(context, "The sign-in response could not be read. Start sign-in again.");
-    }
-    if (!isAuthContextCurrent(context)) return currentAuthResult("Sign-in changed. Start sign-in again.");
+    if (result.stale || !isAuthContextCurrent(context)) return currentAuthResult("Sign-in changed. Start sign-in again.");
+    if (result.timedOut || result.bodyError) return finishFailedSignIn(context, "The sign-in response could not be read. Start sign-in again.");
+    if (!result.response.ok) return finishFailedSignIn(context, `Token exchange failed with HTTP ${result.response.status}.`);
 
     let session;
     try {
-      session = sessionFromTokens(tokenSet);
+      session = sessionFromTokens(result.tokenSet);
     } catch {
       return finishFailedSignIn(context, "The sign-in response was invalid. Start sign-in again.");
     }
@@ -434,7 +461,8 @@ export function createAuthClient({
     if (strict && tokenSet.refresh_token !== undefined && !nonemptyToken(tokenSet.refresh_token)) throw new Error("Invalid refresh token");
     let claims = null;
     if (nonemptyToken(tokenSet.id_token)) claims = decodeJwt(tokenSet.id_token);
-    else if (sessionMode === "identity-token" && !refreshing) throw new Error("Missing identity token");
+    else if (sessionMode === "identity-token") throw new Error("Missing identity token");
+    if (refreshing && sessionMode === "identity-token" && previousSession?.user?.id && claims?.sub !== previousSession.user.id) throw new Error("Refresh identity changed");
     const user = displayUser ? displayUser(claims, previousSession?.user ?? null) : (claims ? {
       id: claims.sub,
       email: claims.email,
